@@ -1,9 +1,12 @@
 import json
 import os
+from collections import defaultdict, deque
 from typing import Dict, List, Tuple
 
 from kafka import KafkaConsumer, KafkaProducer
 import yaml
+
+from narrative import AlertNarrator
 
 
 def load_config():
@@ -100,6 +103,9 @@ def main():
     raw_path = os.path.join(output_dir, "summaries.jsonl")
     alerts_path = os.path.join(output_dir, "alerts.jsonl")
 
+    narrator = AlertNarrator()
+    recent_history: Dict[str, deque] = defaultdict(lambda: deque(maxlen=5))
+
     print("Detector running. Ctrl+C to stop.")
     try:
         with open(raw_path, "a", encoding="utf-8") as raw_f, open(alerts_path, "a", encoding="utf-8") as alerts_f:
@@ -111,6 +117,9 @@ def main():
                     score, reasons = score_event(features, weights, thresholds)
                     severity = severity_from_score(score, severity_map)
 
+                    user_key = features.get("user_id") or "__unknown__"
+                    history = list(recent_history[user_key])
+
                     summary = {
                         "ts": features.get("ts"),
                         "user_id": features.get("user_id"),
@@ -120,6 +129,13 @@ def main():
                         "reasons": reasons,
                         "features": features,
                     }
+
+                    narrative = None
+                    if severity in ("P1", "P2", "P3"):
+                        context_events = history + [features]
+                        narrative = narrator.describe_alert(summary, context_events)
+                        if narrative:
+                            summary["narrative"] = narrative
 
                     raw_f.write(json.dumps(summary) + "\n")
                     raw_f.flush()
@@ -132,9 +148,13 @@ def main():
                             "score": score,
                             "reason": "; ".join(reasons) if reasons else "",
                         }
+                        if narrative:
+                            alert["narrative"] = narrative
                         alerts_f.write(json.dumps(alert) + "\n")
                         alerts_f.flush()
                         producer.send(cfg["kafka"]["alerts_topic"], alert)
+
+                    recent_history[user_key].append(features)
 
                 if not any_message:
                     producer.flush()
