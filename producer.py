@@ -110,11 +110,10 @@ def to_after_hours(now_utc: datetime, tz_name: str, start_hour: int, end_hour: i
 
 
 def suspicious_sequence(start: datetime, tz_name: str, start_hour: int, end_hour: int) -> list:
-    """Craft a short burst of clearly risky behaviour."""
+    """Craft a brief burst of risky behaviour that should raise alerts."""
     user = random.choice(USERS)
     login_time = to_after_hours(start, tz_name, start_hour, end_hour)
     spike_time = login_time + timedelta(minutes=random.randint(3, 6))
-    second_spike = spike_time + timedelta(minutes=random.randint(2, 4))
 
     workstation = f"ws-susp-{random.randint(100, 999)}"
     ip = f"10.{random.randint(40, 99)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
@@ -141,63 +140,7 @@ def suspicious_sequence(start: datetime, tz_name: str, start_hour: int, end_hour
         "rows": random.randint(120_000, 280_000),
     }
 
-    download_evt = {
-        "ts": isoformat(second_spike),
-        "user_id": user["user_id"],
-        "dept": user["dept"],
-        "role": user["role"],
-        "event_id": "evt-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8)),
-        "type": "download",
-        "resource": "SAR_EXPORT",
-        "rows": random.randint(50_000, 180_000),
-    }
-
-    return [login_evt, query_evt, download_evt]
-
-
-def main():
-    cfg = load_config()
-    topic = cfg["kafka"]["input_topic"]
-
-    producer = KafkaProducer(
-        bootstrap_servers=cfg["kafka"]["bootstrap_servers"],
-        acks="all",
-        value_serializer=_serialize,
-        linger_ms=5,
-        retries=5,
-    )
-
-    tz_name = cfg.get("business_hours", {}).get("timezone", "UTC")
-    start_hour = int(cfg.get("business_hours", {}).get("start_hour", 8))
-    end_hour = int(cfg.get("business_hours", {}).get("end_hour", 19))
-
-    pending = deque()
-
-    print(f"Producing to topic {topic} ... Ctrl+C to stop")
-    try:
-        now = datetime.now(timezone.utc)
-        while True:
-            if not pending and random.random() < 0.22:
-                pending.extend(suspicious_sequence(now, tz_name, start_hour, end_hour))
-
-            if pending:
-                evt = pending.popleft()
-                producer.send(topic, evt)
-                now = datetime.fromisoformat(evt["ts"].replace("Z", "+00:00")) + timedelta(minutes=random.randint(5, 20))
-                time.sleep(0.05)
-                continue
-
-            biased = ensure_bias(now, tz_name, start_hour, end_hour)
-            evt = random_event(biased)
-            producer.send(topic, evt)
-
-            gap_seconds = random.randint(90, 480)
-            now = biased + timedelta(seconds=gap_seconds)
-            time.sleep(0.15)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        producer.flush()
+    return [login_evt, query_evt]
 
 
 def ensure_bias(now_utc: datetime, tz_name: str, start_hour: int, end_hour: int) -> datetime:
@@ -205,11 +148,11 @@ def ensure_bias(now_utc: datetime, tz_name: str, start_hour: int, end_hour: int)
     tz = pytz.timezone(tz_name)
     want_inside = random.random() < 0.8
     local = now_utc.astimezone(tz)
-    h = local.hour
+    hour = local.hour
     if start_hour <= end_hour:
-        inside = start_hour <= h < end_hour
+        inside = start_hour <= hour < end_hour
     else:
-        inside = h >= start_hour or h < end_hour
+        inside = hour >= start_hour or hour < end_hour
 
     if want_inside == inside:
         return now_utc
@@ -234,6 +177,59 @@ def ensure_bias(now_utc: datetime, tz_name: str, start_hour: int, end_hour: int)
         microsecond=0,
     )
     return adjusted_local.astimezone(timezone.utc)
+
+
+def schedule_next_burst(min_interval: float, max_interval: float) -> float:
+    return time.perf_counter() + random.uniform(min_interval, max_interval)
+
+
+def main():
+    cfg = load_config()
+    topic = cfg["kafka"]["input_topic"]
+
+    producer = KafkaProducer(
+        bootstrap_servers=cfg["kafka"]["bootstrap_servers"],
+        acks="all",
+        value_serializer=_serialize,
+        linger_ms=5,
+        retries=5,
+    )
+
+    tz_name = cfg.get("business_hours", {}).get("timezone", "UTC")
+    start_hour = int(cfg.get("business_hours", {}).get("start_hour", 8))
+    end_hour = int(cfg.get("business_hours", {}).get("end_hour", 19))
+
+    pending = deque()
+    sim_time = datetime.now(timezone.utc)
+    next_burst_at = schedule_next_burst(18, 25)
+
+    print(f"Producing to topic {topic} ... Ctrl+C to stop")
+    try:
+        while True:
+            tick_start = time.perf_counter()
+
+            if not pending and tick_start >= next_burst_at:
+                pending.extend(suspicious_sequence(sim_time, tz_name, start_hour, end_hour))
+                next_burst_at = schedule_next_burst(18, 25)
+
+            if pending:
+                evt = pending.popleft()
+                producer.send(topic, evt)
+                evt_ts = datetime.fromisoformat(evt["ts"].replace("Z", "+00:00"))
+                sim_time = evt_ts + timedelta(minutes=random.randint(5, 12))
+            else:
+                sim_time = ensure_bias(sim_time, tz_name, start_hour, end_hour)
+                evt = random_event(sim_time)
+                producer.send(topic, evt)
+                sim_time += timedelta(minutes=random.randint(2, 6))
+
+            elapsed = time.perf_counter() - tick_start
+            if elapsed < 1.0:
+                time.sleep(1.0 - elapsed)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        producer.flush()
 
 
 if __name__ == "__main__":
