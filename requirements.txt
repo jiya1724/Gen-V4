@@ -1,0 +1,4 @@
+kafka-python-ng==2.2.2
+PyYAML==6.0.2
+pytz==2024.1
+
